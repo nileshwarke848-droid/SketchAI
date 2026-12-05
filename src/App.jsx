@@ -1,11 +1,12 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowRight, ArrowUp, ArrowUpRight, Bold, BookOpen, Check, Circle, CircleHelp, Copy, Eraser, FlipHorizontal2, Hand, Info, Lasso, LockKeyhole, Maximize2, Minus, MousePointer2, PaintBucket, Pencil, RotateCcw, Sparkles, Square, Trash2, Type, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowRight, ArrowUp, ArrowUpRight, Bold, BookOpen, Check, Circle, CircleHelp, Copy, Download, Eraser, FlipHorizontal2, Hand, Info, Lasso, LockKeyhole, Maximize2, Minus, MousePointer2, PaintBucket, Pencil, RotateCcw, Sparkles, Square, Trash2, Type, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { loadModel, predict } from './ai/model';
 import { getSketchBounds } from './ai/preprocess';
 import SuggestionBar from './components/SuggestionBar';
 import ColorControl from './components/ColorControl';
 import { displayName, getArtworkVariants } from './data/artwork';
 import { buildSuggestions } from './lib/suggestions';
+import { getRecognitionScope, replaceSketchMarks } from './lib/sketch-replacement';
 import { SUGGESTION_SOURCE_PLAN } from './data/suggestion-source-plan';
 import {
   DEFAULT_VIEWPORT,
@@ -20,6 +21,7 @@ import {
 } from './lib/canvas-coordinates';
 import { composeFillBoundary, fillCanvasRegion, fillRasterRegion } from './lib/raster-fill';
 import { drawCanvasStrokeSegment } from './lib/canvas-drawing';
+import { composeDrawing } from './lib/export-png';
 import { DEFAULT_ACTIVE_COLOR, DEFAULT_BACKGROUND_COLOR, normalizeHexColor } from './lib/color-utils';
 import { beginTextCreation, beginTextEditing, cancelTextDraft, confirmTextDraft, updateTextDraftValue } from './lib/text-editor';
 import { EditorHistory } from './lib/editor-history';
@@ -207,6 +209,7 @@ function App() {
     ? false
     : window.location.hash.replace(/^#\/?/, '') === 'faq'));
   const [message, setMessage] = useState('');
+  const [downloading, setDownloading] = useState(false);
   const [showDebug, setShowDebug] = useState(DEBUG_AI);
   const [backend, setBackend] = useState('');
   const [classCount, setClassCount] = useState(0);
@@ -321,11 +324,8 @@ function App() {
     if (!loaded || !sketch) return;
     lastPredictionAtRef.current = performance.now();
     try {
-      const selectedIds = new Set(selectedObjectIdsRef.current);
-      const allMarks = sceneObjectsRef.current.filter((object) => object.isSketchStroke);
-      const selectedMarks = allMarks.filter((object) => selectedIds.has(object.id));
-      const useSelectedMarks = selectedMarks.length > 0;
-      const recognitionSketch = composeRecognitionSketch(useSelectedMarks ? selectedMarks : allMarks, useSelectedMarks);
+      const { marks, selectedOnly } = getRecognitionScope(sceneObjectsRef.current, selectedObjectIdsRef.current);
+      const recognitionSketch = composeRecognitionSketch(marks, selectedOnly);
       const result = predict(loaded.model, loaded.labels, recognitionSketch, { profile: loaded.profile });
       if (result.status === 'error') throw result.error ?? new Error('Inference failed');
       setHasInk(Boolean(result.debug?.bounds));
@@ -1466,6 +1466,60 @@ function App() {
     pushHistory();
   };
 
+  const downloadPng = async () => {
+    if (downloading) return;
+    if (textDraft) {
+      setMessage('Confirm or cancel your text before downloading.');
+      return;
+    }
+    if (pointerRef.current) {
+      setMessage('Finish your current drawing gesture before downloading.');
+      return;
+    }
+    setDownloading(true);
+    try {
+      // Snapshot the raster layers and scene at click time. The view transform,
+      // selection handles, guides and draft overlays are deliberately excluded.
+      const makeCanvas = () => {
+        const surface = document.createElement('canvas');
+        surface.width = W;
+        surface.height = H;
+        return surface;
+      };
+      const fill = makeCanvas();
+      const sketch = makeCanvas();
+      fill.getContext('2d').drawImage(fillRef.current, 0, 0);
+      sketch.getContext('2d').drawImage(sketchRef.current, 0, 0);
+      const objects = sceneObjectsRef.current.map((object) => ({ ...object }));
+      const background = backgroundColorRef.current;
+      await Promise.all(objects.map((object) => {
+        if (object.type === 'bitmap') {
+          if (bitmapCacheRef.current.has(object.bitmapId)) return Promise.resolve();
+          if (!object.bitmap) throw new Error('A sketch bitmap is unavailable.');
+          return bitmapCacheRef.current.ensure(object.bitmapId, object.bitmap);
+        }
+        if (object.type === 'artwork') {
+          return imageCacheRef.current.ensure(object.artwork, object.color);
+        }
+        return Promise.resolve();
+      }));
+      const scene = makeCanvas();
+      renderScene(objects, scene, sceneImageCacheRef.current);
+      const image = composeDrawing({ canvas: makeCanvas(), backgroundColor: background, fill, scene, sketch });
+      const link = document.createElement('a');
+      link.href = image.toDataURL('image/png');
+      link.download = 'sketchai-drawing.png';
+      document.body.appendChild(link);
+      try { link.click(); } finally { link.remove(); }
+      setMessage('Your PNG is ready to download.');
+    } catch (error) {
+      console.error('Could not download the drawing:', error);
+      setMessage('Could not download the drawing. Please try again.');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
   const insert = async (target) => {
     const label = typeof target === 'string' ? target : target.label;
     const variant = typeof target === 'string' ? getArtworkVariants(label)[0] ?? null : target.variant ?? null;
@@ -1473,7 +1527,11 @@ function App() {
       setMessage('That guess has no illustration yet — try another suggestion.');
       return;
     }
-    const bounds = getSketchBounds(composeRecognitionSketch());
+    if (pointerRef.current) return;
+    const sceneAtClick = sceneObjectsRef.current;
+    const selectionAtClick = selectedObjectIdsRef.current;
+    const { marks, selectedOnly } = getRecognitionScope(sceneAtClick, selectionAtClick);
+    const bounds = getSketchBounds(composeRecognitionSketch(marks, selectedOnly));
     if (!bounds.width) {
       setMessage('Draw a sketch first, then add an illustration.');
       return;
@@ -1482,7 +1540,8 @@ function App() {
       const revision = ++revisionRef.current;
       const objectColor = defaultSceneObjectColor(variant, activeColor);
       await imageCacheRef.current.ensure(variant, objectColor);
-      if (revision !== revisionRef.current) return;
+      if (revision !== revisionRef.current || sceneAtClick !== sceneObjectsRef.current
+        || selectionAtClick !== selectedObjectIdsRef.current || pointerRef.current) return;
       const placement = getSceneObjectPlacement(bounds, variant, W, H);
       if (!placement) throw new Error('The sketch bounds could not be measured.');
       const object = createSceneObject({
@@ -1493,15 +1552,17 @@ function App() {
         ...placement,
         zIndex: sceneObjectsRef.current.length,
       });
-      syncScene(addSceneObject(sceneObjectsRef.current, object));
+      syncScene(replaceSketchMarks(sceneAtClick, marks, object));
       chooseObject(object.id);
       setTool('select');
       clearPredictionTimer(timerRef);
-      sketchRef.current.getContext('2d').clearRect(0, 0, W, H);
-      sketchSnapshotRef.current = sketchRef.current.getContext('2d').getImageData(0, 0, W, H);
+      if (!selectedOnly) {
+        sketchRef.current.getContext('2d').clearRect(0, 0, W, H);
+        sketchSnapshotRef.current = sketchRef.current.getContext('2d').getImageData(0, 0, W, H);
+      }
       setRecognition(IDLE);
       setHasInk(false);
-      setMessage(`Added a clean ${displayName(label)} object. Select it to move, resize, rotate or recolor it.`);
+      setMessage(`Replaced your sketch with a clean ${displayName(label)} object. Move, resize, rotate or recolor it.`);
       pushHistory();
       schedulePrediction();
     } catch (error) {
@@ -1653,6 +1714,7 @@ function App() {
       <div className="workspace-heading"><div><span className="section-number">01 /</span><h2>Your canvas</h2><span className="heading-sub">A space to make your mark.</span></div><div className="workspace-actions">
         <div className="guessing-control"><span>Guessing</span><button type="button" role="switch" className={`guessing-switch ${guessingEnabled ? 'enabled' : ''}`} aria-label="AI guessing" aria-checked={guessingEnabled} onClick={toggleGuessing}><span className="guessing-switch-thumb"/></button><strong aria-live="polite">{guessingEnabled ? 'Yes' : 'No'}</strong></div>
         <button className="text-button" onClick={clear}><Trash2 size={16}/> Clear canvas</button>
+        <button type="button" className="primary-button" onClick={downloadPng} disabled={downloading} aria-label="Download drawing as PNG" title="Download the full canvas as a PNG"><Download size={16}/> {downloading ? 'Preparing…' : 'Download PNG'}</button>
       </div></div>
       <div className={`workspace ${guessingEnabled ? '' : 'workspace-no-guessing'}`}>
         <div className="editor">
@@ -1885,7 +1947,7 @@ function App() {
       <div className="page-bottom"><span><span className="tiny-star">✳</span> Made by Punit Nilesh Warke — for the joy of creating.</span><span>SKETCHAI — AI DRAWING RECOGNITION PROJECT</span></div>
     </main>
     {showFaq && <Suspense fallback={null}><FaqPage onClose={closeFaq} /></Suspense>}
-    {showHelp && <div className="modal-backdrop" onMouseDown={() => setShowHelp(false)}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" onMouseDown={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setShowHelp(false)} aria-label="Close"><X size={20}/></button><div className="panel-title-icon"><Sparkles size={20}/></div><span className="section-number">THE LITTLE DETAILS</span><h2 id="help-title">How it works<span>.</span></h2><p>From a few lines to a little inspiration, in five simple steps.</p><ol><li>Sketch with the pencil, add editable text with the Text tool, or use Fill on a connected region. Select Doodle draws a closed loop or an open stroke to select objects without erasing; hold Shift to add to a selection. Sketch ink, fills and objects stay on separate layers.</li><li>SketchAI crops, centers and normalizes the sketch for the active model: 96 × 96 for the supplied 333-class model, or 28 × 28 for the retained fallback models.</li><li>A neural network looks for patterns in the pixels.</li><li>The active drawing classifier looks at the pixels and predicts the most likely objects with confidence scores. It knows {classCount || 345} categories, so unusual objects may be guessed as something similar.</li><li>Choose an illustration to add an editable object. Select artwork or text to move, resize, rotate, recolor, duplicate, reorder or delete it. Text can be edited inline and artwork can be flipped. Zoom with the controls or wheel, and pan with Space + drag or the Hand tool; view changes never alter document coordinates.</li></ol><div className="privacy-note"><LockKeyhole size={17}/> Recognition runs locally in your browser. Your rough sketch stays separate from clean objects.</div><button className="primary-button modal-done" onClick={() => setShowHelp(false)}>Got it <ArrowRight size={16}/></button></section></div>}
+    {showHelp && <div className="modal-backdrop" onMouseDown={() => setShowHelp(false)}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" onMouseDown={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setShowHelp(false)} aria-label="Close"><X size={20}/></button><div className="panel-title-icon"><Sparkles size={20}/></div><span className="section-number">THE LITTLE DETAILS</span><h2 id="help-title">How it works<span>.</span></h2><p>From a few lines to a little inspiration, in five simple steps.</p><ol><li>Sketch with the pencil, add editable text with the Text tool, or use Fill on a connected region. Select Doodle draws a closed loop or an open stroke to select objects without erasing; hold Shift to add to a selection. Sketch ink, fills and objects stay on separate layers.</li><li>SketchAI crops, centers and normalizes the sketch for the active model: 96 × 96 for the supplied 333-class model, or 28 × 28 for the retained fallback models.</li><li>A neural network looks for patterns in the pixels.</li><li>The active drawing classifier looks at the pixels and predicts the most likely objects with confidence scores. It knows {classCount || 345} categories, so unusual objects may be guessed as something similar.</li><li>Choose an illustration to replace the recognized sketch with an editable object. Select artwork or text to move, resize, rotate, recolor, duplicate, reorder or delete it. Text can be edited inline and artwork can be flipped. Zoom with the controls or wheel, and pan with Space + drag or the Hand tool; view changes never alter document coordinates.</li></ol><div className="privacy-note"><LockKeyhole size={17}/> Recognition runs locally in your browser. Undo restores your rough sketch after replacement.</div><button className="primary-button modal-done" onClick={() => setShowHelp(false)}>Got it <ArrowRight size={16}/></button></section></div>}
   </div>;
 }
 

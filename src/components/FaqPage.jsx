@@ -152,7 +152,7 @@ const QUESTIONS = [
   },
   {
     q: 'Can I save what I make?',
-    a: 'There is no image export yet — the canvas is a live document, so take a screenshot if you need a copy. Closing the tab starts you with a fresh canvas.',
+    a: 'Use Download PNG to save the full canvas, including its background. Your drawing stays editable in the current tab; closing it starts you with a fresh canvas.',
   },
   {
     q: 'How do you know the app still works?',

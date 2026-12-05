@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import { createCanvas } from '@napi-rs/canvas';
+import { composeDrawing } from '../src/lib/export-png.js';
+
+const make = () => createCanvas(5, 3);
+const fill = make();
+fill.getContext('2d').fillStyle = '#00ff00';
+fill.getContext('2d').fillRect(1, 0, 3, 1);
+const scene = make();
+scene.getContext('2d').fillStyle = '#ff0000';
+scene.getContext('2d').fillRect(2, 0, 2, 1);
+const sketch = make();
+sketch.getContext('2d').fillStyle = '#0000ff';
+sketch.getContext('2d').fillRect(3, 0, 1, 1);
+const output = composeDrawing({ canvas: make(), backgroundColor: '#123456', fill, scene, sketch });
+const ctx = output.getContext('2d');
+const pixel = (x, y) => [...ctx.getImageData(x, y, 1, 1).data];
+assert.deepEqual(pixel(0, 0), [18, 52, 86, 255], 'opaque background is exported');
+assert.deepEqual(pixel(1, 0), [0, 255, 0, 255], 'fills are exported');
+assert.deepEqual(pixel(2, 0), [255, 0, 0, 255], 'scene is above the fill');
+assert.deepEqual(pixel(3, 0), [0, 0, 255, 255], 'sketch ink is above the scene');
+assert.equal(output.width, 5);
+assert.equal(output.height, 3);
+assert.match(output.toDataURL('image/png'), /^data:image\/png;base64,/);
+console.log('PNG compositing includes background, fills, scene and sketch in layer order.');
