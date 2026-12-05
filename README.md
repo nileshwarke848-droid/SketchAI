@@ -33,8 +33,8 @@ API key, or paid service is required. Your drawing stays in your browser.
   background changes and clear. History keeps the most recent 24 completed
   actions. Zoom and pan are view-only. Use Ctrl/Cmd+Z to undo and
   Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y to redo.
-- PNG download/export is intentionally not part of the product. The workspace
-  prioritizes keeping clean artwork editable instead of flattening it into a file.
+- Download the full canvas as a 1200 × 720 PNG, including its background, fills,
+  artwork and sketch ink. Export does not change the editable workspace.
 - A short “How it works” explanation for a school demonstration.
 
 ## Search and AI-crawler setup
@@ -361,7 +361,7 @@ from the editable scene-object list. A separate temporary sketch canvas feeds th
 recognizer, so clean objects never enter the model input and rough drawing never
 changes accepted artwork.
 
-## Editable workspace and export decision
+## Editable workspace and PNG download
 
 Accepted illustrations and text become structured scene objects. Artwork stores
 its immutable variant and transforms; text stores its content, safe font settings,
@@ -378,10 +378,10 @@ all tools and selection handles. Changing the view does not move or scale scene
 data. Completed content actions—including text edits, fills and background
 changes—are one undo step each; view navigation is not in document history.
 
-PNG download/export was intentionally removed as a product decision. SketchAI's
-workspace is focused on editable scene objects rather than flattening the current
-canvas composition into a PNG. There is no download button, export fallback,
-transparent-export setting or PNG export helper in the browser editor.
+Download PNG composites the background, fill, scene and sketch layers at the
+full 1200 × 720 document size. Zoom, pan and selection handles do not affect the
+image, and the editor remains editable. Confirm or cancel a text draft first.
+The PNG is a flattened image, not an editable project file.
 
 ## Inspecting the model input (development only)
 
@@ -438,7 +438,7 @@ problems found, and the application test results.
 
 `docs/RELEASE-345.md` is a historical release record for the 345-category
 licensing investigation, top-10 predictions, artwork library and release tests.
-It also notes that its PNG export feature has since been intentionally retired.
+The current PNG download behavior is described above.
 
 ## Limitations
 

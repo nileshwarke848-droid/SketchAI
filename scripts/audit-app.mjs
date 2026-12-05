@@ -557,7 +557,7 @@ async function main() {
   check('every suggestion has a readable name', cardNames.every(Boolean), cardNames.slice(0, 4).join(', '));
   check('suggestions are real buttons', cards.length > 0 && cards.every((card) => card.tagName === 'BUTTON'));
   check('suggestions have action-oriented accessible names', cards.length > 0
-    && cards.every((card) => /^Insert .+ drawing$/.test(card.getAttribute('aria-label') ?? '')));
+    && cards.every((card) => /^Replace sketch with .+ drawing$/.test(card.getAttribute('aria-label') ?? '')));
   check('leading suggestions cover different classes', new Set(cardNames.slice(0, 5)).size === Math.min(5, cardNames.length));
   const footnote = document.querySelector('.prediction-footnote')?.textContent ?? '';
   check('prediction footnote reports the visible guess count', /Top \d+ guesses/.test(footnote), footnote.trim());
@@ -603,12 +603,12 @@ async function main() {
   }
   const insertionCanvas = document.querySelector('.art-canvas');
   const geometryAfterInsert = selectedGeometry(document);
-  check('accepted suggestion adds an artwork beside the editable pencil stroke', countObjects(insertionCanvas) === 2,
+  check('accepted suggestion replaces the editable pencil stroke with artwork', countObjects(insertionCanvas) === 1,
     `${countObjects(insertionCanvas)} objects`);
   check('clean artwork is rendered from scene state', inkPixels(insertionCanvas) > 0);
-  check('AI keeps recognizing the editable hand-drawn stroke after artwork insertion',
-    Boolean(document.querySelector('.primary-name')) && inkPixels(sketch) === 0
-      && countObjects(insertionCanvas) === 2);
+  check('AI clears predictions when the recognized stroke has been replaced',
+    !document.querySelector('.primary-name') && inkPixels(sketch) === 0
+      && countObjects(insertionCanvas) === 1);
   check('acceptance leaves the temporary rough layer empty', inkPixels(sketch) === 0);
   check('new object is selected and enters select mode', Boolean(geometryAfterInsert)
     && document.querySelector('button[aria-label="Select tool"]')?.getAttribute('aria-pressed') === 'true');
@@ -658,14 +658,14 @@ async function main() {
     outlineColor?.value?.toUpperCase() === '#1E90FF' && fadingPolyline?.getAttribute('stroke') === '#1E90FF');
   await sleep(170);
   const doodleOverlay = document.querySelector('.selection-overlay');
-  check('an open dotted stroke selects touched objects and leaves pixels intact', countObjects(canvas) === 2
-    && Number(doodleOverlay?.dataset.selectionCount ?? 0) === 2);
+  check('an open dotted stroke selects touched objects and leaves pixels intact', countObjects(canvas) === 1
+    && Number(doodleOverlay?.dataset.selectionCount ?? 0) === 1);
   check('the dotted outline is gone once the selection lands 120 ms after release',
     !doodleOverlay?.querySelector('.selection-doodle-path'));
   click(window, 'button[aria-label="Select tool"]');
   await sleep(30);
   check('leaving Select Doodle keeps the selected objects but clears its temporary dotted path',
-    Number(document.querySelector('.selection-overlay')?.dataset.selectionCount ?? 0) === 2
+    Number(document.querySelector('.selection-overlay')?.dataset.selectionCount ?? 0) === 1
       && !document.querySelector('.selection-doodle-path'));
   const visibleLayers = ['.canvas-wrap', '.art-canvas', '.sketch-overlay', '.selection-overlay']
     .map((selector) => document.querySelector(selector));
@@ -676,8 +676,40 @@ async function main() {
       && rect.width === first.width && rect.height === first.height && rect.bottom === first.bottom;
   });
   check('wrapper, art, sketch and selection DOM bounds match', sameLayerBounds);
-  check('user-facing export controls are intentionally absent', ![...document.querySelectorAll('button, a')]
-    .some((element) => /download|export|transparent/i.test(element.textContent ?? element.getAttribute('aria-label') ?? '')));
+  check('PNG download button is available', Boolean(document.querySelector('button[aria-label="Download drawing as PNG"]')));
+  let downloaded;
+  const originalAnchorClick = window.HTMLAnchorElement.prototype.click;
+  window.HTMLAnchorElement.prototype.click = function captureDownload() {
+    downloaded = { href: this.href, name: this.download };
+  };
+  click(window, 'button[aria-label="Download drawing as PNG"]');
+  await waitFor(() => Boolean(downloaded));
+  const firstDownload = downloaded;
+  click(window, 'button[aria-label="Zoom in"]');
+  await sleep(30);
+  downloaded = null;
+  click(window, 'button[aria-label="Download drawing as PNG"]');
+  await waitFor(() => Boolean(downloaded));
+  check('zoom does not change the downloaded image', Boolean(downloaded) && downloaded.href === firstDownload?.href);
+  click(window, 'button[aria-label="Reset view"]');
+  await sleep(30);
+  window.HTMLAnchorElement.prototype.click = originalAnchorClick;
+  check('download emits a named PNG', downloaded?.name === 'sketchai-drawing.png'
+    && downloaded?.href.startsWith('data:image/png;base64,'));
+  if (downloaded) {
+    const png = await loadImage(Buffer.from(downloaded.href.split(',')[1], 'base64'));
+    const actual = createCanvas(png.width, png.height);
+    actual.getContext('2d').drawImage(png, 0, 0);
+    const expectedImage = createCanvas(CANVAS_W, CANVAS_H);
+    const ctx = expectedImage.getContext('2d');
+    ctx.fillStyle = document.querySelector('.canvas-stage').dataset.backgroundColor;
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    for (const layer of [document.querySelector('.fill-canvas'), canvas, sketch]) ctx.drawImage(layer.__backing, 0, 0);
+    check('download contains the full composition at document size without selection overlays',
+      png.width === CANVAS_W && png.height === CANVAS_H
+        && Buffer.from(actual.getContext('2d').getImageData(0, 0, CANVAS_W, CANVAS_H).data)
+          .equals(Buffer.from(ctx.getImageData(0, 0, CANVAS_W, CANVAS_H).data)));
+  }
 
   const undo = document.querySelector('button[aria-label="Undo"]');
   const redo = document.querySelector('button[aria-label="Redo"]');
@@ -690,12 +722,16 @@ async function main() {
   check('redo is enabled after undo', Boolean(redo && !redo.disabled));
   click(window, 'button[aria-label="Redo"]');
   await sleep(150);
-  check('redo restores the artwork beside the pencil stroke', countObjects(canvas) === 2);
+  check('redo replaces the stroke with the artwork again', countObjects(canvas) === 1
+    && document.querySelector('.selection-overlay')?.dataset.objectType === 'artwork');
   check('redo restores an empty temporary sketch', inkPixels(sketch) === 0);
 
   section('Pencil strokes stay individually editable');
   click(window, 'button[aria-label="Pencil"]');
   await sleep(30);
+  // Add an independent pencil stroke for the mixed-selection tests below.
+  drawLine(window, canvas, 200, 600, 280, 600);
+  await sleep(80);
   drawLine(window, canvas, 930, 600, 1010, 600);
   await sleep(80);
   check('a second pencil drag creates a second independent scene object', countObjects(canvas) === 3);
@@ -1098,7 +1134,7 @@ async function main() {
     .find((card) => card.querySelector('.s-card-art svg'));
   overlappingCard?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
   await sleep(180);
-  check('overlapping acceptance adds another editable object', countObjects(canvas) === 3);
+  check('overlapping acceptance replaces only the rough stroke', countObjects(canvas) === 2);
   check('overlapping acceptance clears rough pixels but keeps clean art', inkPixels(sketch) === 0 && inkPixels(canvas) > 0);
 
   click(window, 'button[aria-label="Pencil"]');
@@ -1106,14 +1142,14 @@ async function main() {
   const cleanBeforeSeparateSketch = canvasHash(canvas);
   drawCircle(window, canvas, 300, 200, 70);
   await sleep(80);
-  check('separate pencil drag adds an independent editable scene object', canvasHash(canvas) !== cleanBeforeSeparateSketch && countObjects(canvas) === 4);
+  check('separate pencil drag adds an independent editable scene object', canvasHash(canvas) !== cleanBeforeSeparateSketch && countObjects(canvas) === 3);
   await sleep(2200);
   const separateCard = [...document.querySelectorAll('button.s-card')]
     .find((card) => card.querySelector('.s-card-art svg'));
   const beforeSeparateInsert = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
   separateCard?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
   await sleep(180);
-  check('a separate accepted drawing adds another object beside both pencil strokes', countObjects(canvas) === 5);
+  check('a separate accepted drawing replaces its stroke and preserves both artworks', countObjects(canvas) === 3);
   check('inserting a separate object changes only its own placed bounds',
     canvasChangesOnlyWithin(canvas, beforeSeparateInsert, selectedGeometry(document)));
 
@@ -1122,11 +1158,11 @@ async function main() {
   drawLine(window, canvas, 230, 200, 370, 200);
   await sleep(120);
   const objectsAfterClassicErase = countObjects(canvas);
-  check('eraser removes crossed object pixels without drawing onto clean pixels', objectsAfterClassicErase < 5 && inkPixels(sketch) === 0,
-    `${objectsAfterClassicErase} of 5 objects remain`);
+  check('eraser removes crossed object pixels without drawing onto clean pixels', objectsAfterClassicErase < 3 && inkPixels(sketch) === 0,
+    `${objectsAfterClassicErase} of 3 objects remain`);
   click(window, 'button[aria-label="Undo"]');
   await sleep(100);
-  check('one undo restores the object removed by an eraser gesture', countObjects(canvas) === 5);
+  check('one undo restores the object removed by an eraser gesture', countObjects(canvas) === 3);
   click(window, 'button[aria-label="Redo"]');
   await sleep(100);
   check('one redo reapplies that eraser gesture', countObjects(canvas) === objectsAfterClassicErase);
@@ -1363,10 +1399,7 @@ async function main() {
   check('undo restores the complete pre-clear scene and sketch',
     countObjects(canvas) === objectsBeforeClear && inkPixels(canvas) > 0 && inkPixels(sketch) === 0,
     `${countObjects(canvas)} of ${objectsBeforeClear} objects`);
-  check('there is no download/export/transparent UI or retry link',
-    ![...document.querySelectorAll('button, a')].some((element) => /download|export|transparent|save the png/i.test(
-      `${element.textContent ?? ''} ${element.getAttribute('aria-label') ?? ''}`,
-    )));
+  check('PNG download remains available after undo and clear', Boolean(document.querySelector('button[aria-label="Download drawing as PNG"]')));
 
   section('Full-height wrapper pointer input');
   click(window, 'button[aria-label="Pencil"]');
@@ -1419,6 +1452,14 @@ async function main() {
   let textInput = document.querySelector('input[aria-label="Enter canvas text"]');
   check('Text mode opens a compact contextual input at the canvas click', Boolean(textInput),
     `tool=${document.querySelector('.canvas-wrap')?.className}; draft=${Boolean(document.querySelector('.text-entry'))}; point=${textClient.x},${textClient.y}`);
+  let draftDownload = false;
+  window.HTMLAnchorElement.prototype.click = () => { draftDownload = true; };
+  click(window, 'button[aria-label="Download drawing as PNG"]');
+  await sleep(30);
+  window.HTMLAnchorElement.prototype.click = originalAnchorClick;
+  check('download asks for unfinished text to be confirmed instead of omitting it', !draftDownload
+    && document.body.textContent.includes('Confirm or cancel your text before downloading.')
+    && Boolean(document.querySelector('.text-entry')));
   textInput?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
   await sleep(20);
   check('Escape cancels text creation without adding an object', countObjects(canvas) === 0 && !document.querySelector('.text-entry'));
@@ -1872,7 +1913,7 @@ async function main() {
     && Number(stage.dataset.viewPanX) === 0 && Number(stage.dataset.viewPanY) === 0);
 
   section('Parametric shape tools and selected-mark guessing');
-  click(window, 'button[aria-label="Clear canvas"]');
+  clearButton?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
   await sleep(30);
   const shapeButtons = ['Line tool', 'Rectangle tool', 'Ellipse tool', 'Arrow tool'];
   check('line, rectangle, ellipse and arrow tools are available',
@@ -1948,6 +1989,57 @@ async function main() {
   check('Escape closes the FAQ page and restores the canvas',
     !document.querySelector('.faq-screen') && dom.window.location.hash === '');
   check('closing the FAQ page leaves the drawing untouched', countObjects(canvas) === objectsBeforeFaqClose);
+
+  section('Replacement scope with multiple sketches');
+  window.__auditCanvasRect = { left: 0, top: 0, width: CANVAS_W, height: CANVAS_H };
+  clearButton?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(40);
+  click(window, 'button[aria-label="Pencil"]');
+  await sleep(40);
+  drawCircle(window, canvas, 280, 230, 65);
+  await sleep(40);
+  drawCircle(window, canvas, 850, 450, 70);
+  await sleep(350);
+  check('two separate sketches are available before replacement', countObjects(canvas) === 2, `count=${countObjects(canvas)} current=${countObjects(document.querySelector('.art-canvas'))} connected=${canvas.isConnected} tool=${document.querySelector('.canvas-wrap')?.className}`);
+  const bothSketchesHash = canvasHash(canvas);
+  click(window, 'button[aria-label="Select tool"]');
+  await sleep(30);
+  const firstSketch = logicalToClient(window, 280, 230);
+  pointer(window, canvas, 'pointerdown', firstSketch.x, firstSketch.y);
+  pointer(window, canvas, 'pointerup', firstSketch.x, firstSketch.y);
+  await sleep(350);
+  const selectedCard = document.querySelector('button.s-card');
+  selectedCard?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(250);
+  const replaced = selectedGeometry(document);
+  check('selected sketch is replaced in its own location, leaving the other sketch', Boolean(selectedCard)
+    && countObjects(canvas) === 2 && replaced?.x < 400
+    && document.querySelector('.selection-overlay')?.dataset.objectType === 'artwork');
+  click(window, 'button[aria-label="Undo"]');
+  await sleep(150);
+  check('undo restores the selected sketch without losing the other', countObjects(canvas) === 2
+    && canvasHash(canvas) === bothSketchesHash);
+  click(window, 'button[aria-label="Redo"]');
+  await sleep(150);
+  check('redo replaces the selected sketch again', countObjects(canvas) === 2
+    && document.querySelector('.selection-overlay')?.dataset.objectType === 'artwork');
+
+  clearButton?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(40);
+  click(window, 'button[aria-label="Pencil"]');
+  await sleep(40);
+  drawLine(window, canvas, 300, 250, 420, 250);
+  await sleep(40);
+  drawLine(window, canvas, 300, 300, 420, 300);
+  await sleep(350);
+  const allCard = document.querySelector('button.s-card');
+  allCard?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await sleep(250);
+  check('with no selected sketch all recognized pencil strokes are replaced together', Boolean(allCard)
+    && countObjects(canvas) === 1 && document.querySelector('.selection-overlay')?.dataset.objectType === 'artwork');
+  click(window, 'button[aria-label="Undo"]');
+  await sleep(150);
+  check('one undo restores all strokes in the replaced sketch', countObjects(canvas) === 2);
 
   dom.window.close();
   console.log('\n' + '='.repeat(60));

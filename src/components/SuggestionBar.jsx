@@ -76,8 +76,8 @@ export default function SuggestionBar({
               className={`s-card${card.illustrated ? '' : ' text-only'}`}
               onClick={() => onInsert(card)}
               // Real button semantics: the accessible name says what it does.
-              aria-label={`Insert ${card.name} drawing`}
-              title={`Insert ${card.name} drawing`}
+              aria-label={`Replace sketch with ${card.name} drawing`}
+              title={`Replace sketch with ${card.name} drawing`}
             >
               <span className="s-card-art">
                 {card.illustrated ? (
